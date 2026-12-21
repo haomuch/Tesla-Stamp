@@ -176,7 +176,6 @@
     const previewPipe = createGlPipeline(cvs);
     const gl = previewPipe ? previewPipe.gl : null;
     const hasWebGL = !!previewPipe;
-    let activeExportPipe = null;
 
     if (!hasWebGL) {
         alert(t('webglAlert'));
@@ -222,15 +221,6 @@
             previewPipe.cachedH = -1;
             previewPipe.textTexInit = false;
         }
-    };
-
-    const disposeExportPipe = () => {
-        if (!activeExportPipe) return;
-        try {
-            const loseExt = activeExportPipe.gl.getExtension('WEBGL_lose_context');
-            if (loseExt) loseExt.loseContext();
-        } catch (_) { }
-        activeExportPipe = null;
     };
 
     const sharedTextEncoder = new TextEncoder();
@@ -781,15 +771,6 @@
         compositeSplitBelow = layout.splitBelow;
         console.log(`导出直接降采样：${inWidth}×${inHeight} → ${exportWidth}×${exportHeight}`);
 
-        // 离屏导出画布（不挂载 DOM，避免在屏合成器 60Hz VSync 节流测试）
-        disposeExportPipe();
-        const exportCanvas = document.createElement('canvas');
-        exportCanvas.width = exportWidth;
-        exportCanvas.height = exportHeight;
-        activeExportPipe = createGlPipeline(exportCanvas) || previewPipe;
-        const targetExportCvs = activeExportPipe.canvas;
-        console.log(`[合成管线] 使用${activeExportPipe !== previewPipe ? '离屏(detached)' : '在屏'} WebGL 画布`);
-
         // 仅在分辨率变化时重置画布（重置会清空内容）；分辨率不变则保留预览帧，避免合成开头黑屏闪烁
         if (cvs.width !== exportWidth || cvs.height !== exportHeight) {
             cvs.width = exportWidth;
@@ -945,16 +926,6 @@
             updateStatus(t('statusSynthesizing'), true);
 
             let lastUiUpdateTs = 0;
-            const synthStats = {
-                startTs: performance.now(),
-                frames: 0,
-                drawMs: 0,
-                encodeMs: 0,
-                loadMs: 0,
-                waitMs: 0,
-                decWaitCount: 0,
-                encWaitCount: 0
-            };
 
             await new Promise(async (resolve, reject) => {
                 const cleanup = () => { onEncoderError = null; };
@@ -996,25 +967,19 @@
                                 if (!isRecording || clipAborted) return;
                                 const timeSec = frame.timestamp / 1000000;
                                 if (timeSec >= skipBefore) {
-                                    const exportPipe = activeExportPipe || previewPipe;
-                                    const tDraw0 = performance.now();
-                                    drawFrame(timeSec, frame, exportPipe);
-                                    const tDraw1 = performance.now();
-                                    synthStats.drawMs += (tDraw1 - tDraw0);
+                                    drawFrame(timeSec, frame);
 
                                     if (encoder && encoder.state === 'configured') {
                                         const pts = Math.round(frameCount * frameDurationUs);
                                         const forceKeyFrame = (frameCount % keyframeInterval) === 0;
 
-                                        const outFrame = new VideoFrame(exportPipe.canvas, {
+                                        const outFrame = new VideoFrame(cvs, {
                                             timestamp: pts,
                                             duration: frameDurationUs
                                         });
                                         maybeEncode(outFrame, { keyFrame: forceKeyFrame });
                                         outFrame.close();
-                                        synthStats.encodeMs += (performance.now() - tDraw1);
                                         frameCount++;
-                                        synthStats.frames++;
 
                                         const now = performance.now();
                                         if (now - lastUiUpdateTs > 33) {
@@ -1088,18 +1053,12 @@
                                 const waitDecode = decoder.decodeQueueSize > 16;
                                 const waitEncode = !!(encoder && encoder.encodeQueueSize > 12);
                                 if (!waitDecode && !waitEncode) break;
-                                const tW0 = performance.now();
                                 await waitForQueueDrain(decoder, waitDecode, waitEncode);
-                                synthStats.waitMs += (performance.now() - tW0);
-                                if (waitDecode) synthStats.decWaitCount++;
-                                if (waitEncode) synthStats.encWaitCount++;
                                 lastUiYieldTs = performance.now();
                             }
                             if (!isRecording || clipAborted || decoder.state !== 'configured') break;
 
-                            const tL0 = performance.now();
                             const sampleData = await s.loadData();
-                            synthStats.loadMs += (performance.now() - tL0);
                             if (!sampleData) {
                                 console.warn(`样本 #${i} 超出文件范围，本段提前结束`);
                                 break;
@@ -1137,15 +1096,6 @@
                         await processClip(clips[clipOrdinal], clipOrdinal);
                     }
                     if (isRecording) {
-                        const elapsedSec = Math.max(0.001, (performance.now() - synthStats.startTs) / 1000);
-                        const n = Math.max(1, synthStats.frames);
-                        console.log(
-                            `[合成耗时] ${synthStats.frames} 帧 / ${elapsedSec.toFixed(2)}s (${(synthStats.frames / elapsedSec).toFixed(1)} fps) | ` +
-                            `drawFrame均值: ${(synthStats.drawMs / n).toFixed(2)}ms | ` +
-                            `VideoFrame+encode均值: ${(synthStats.encodeMs / n).toFixed(2)}ms | ` +
-                            `loadData累计: ${synthStats.loadMs.toFixed(0)}ms | ` +
-                            `背压等待累计: ${synthStats.waitMs.toFixed(0)}ms (decode:${synthStats.decWaitCount}次, encode:${synthStats.encWaitCount}次)`
-                        );
                         currentClipContext = refClip;
                         cleanup();
                         await stopRecording();
@@ -1246,8 +1196,7 @@
                 compositeSplitBelow = layout.splitBelow;
                 resetCanvasCache();
             }
-            // 释放各片段解析器的顺序预读缓冲（每个最多 1MB）与离屏导出上下文
-            disposeExportPipe();
+            // 释放各片段解析器的顺序预读缓冲（每个最多 1MB）
             for (const c of clips) { if (c.parser) c.parser.releaseReadBuffer(); }
             stopInProgress = false;
             updateStartButtonState(); stopRecBtn.disabled = true;

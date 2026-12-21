@@ -50,25 +50,11 @@
     }
 
     // --- Rendering Initialization ---
-    const cvs = document.querySelector("#videoCanvas");
-    const gl = cvs.getContext('webgl2', { alpha: false, antialias: false, depth: false });
+    const createGlPipeline = (targetCanvas) => {
+        const ctx = targetCanvas.getContext('webgl2', { alpha: false, antialias: false, depth: false });
+        if (!ctx) return null;
 
-    // Feature detection（WebCodecs 等能力统一由 checkCapabilities 检查）
-    const hasWebGL = !!(gl);
-
-    if (!hasWebGL) {
-        alert(t('webglAlert'));
-    }
-
-    // WebGL resources
-    let vsSource, fsSource, compileShader;
-    let vertexShader, fragmentShader, program;
-    let positionLoc, texCoordLoc, videoTexLoc, textTexLoc, barRatioLoc;
-    let positionBuffer, texCoordBuffer, vao;
-    let videoTexture, textTexture;
-
-    if (hasWebGL) {
-        vsSource = `#version 300 es
+        const vs = `#version 300 es
         in vec4 a_position;
         in vec2 a_texCoord;
         out vec2 v_texCoord;
@@ -77,7 +63,7 @@
             v_texCoord = vec2(a_texCoord.x, 1.0 - a_texCoord.y);
         }`;
 
-        fsSource = `#version 300 es
+        const fs = `#version 300 es
         precision highp float;
         in vec2 v_texCoord;
         uniform sampler2D u_videoTex;
@@ -102,74 +88,98 @@
             outColor = mix(vidColor, textColor, textColor.a);
         }`;
 
-        compileShader = (gl, type, source) => {
-            const shader = gl.createShader(type);
-            gl.shaderSource(shader, source);
-            gl.compileShader(shader);
-            if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-                console.error("Shader compile error:", gl.getShaderInfoLog(shader));
-                gl.deleteShader(shader);
+        const compile = (type, source) => {
+            const shader = ctx.createShader(type);
+            ctx.shaderSource(shader, source);
+            ctx.compileShader(shader);
+            if (!ctx.getShaderParameter(shader, ctx.COMPILE_STATUS)) {
+                console.error("Shader compile error:", ctx.getShaderInfoLog(shader));
+                ctx.deleteShader(shader);
                 return null;
             }
             return shader;
         };
 
-        vertexShader = compileShader(gl, gl.VERTEX_SHADER, vsSource);
-        fragmentShader = compileShader(gl, gl.FRAGMENT_SHADER, fsSource);
-        program = gl.createProgram();
-        gl.attachShader(program, vertexShader);
-        gl.attachShader(program, fragmentShader);
-        gl.linkProgram(program);
-        if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-            const info = gl.getProgramInfoLog(program);
+        const vShader = compile(ctx.VERTEX_SHADER, vs);
+        const fShader = compile(ctx.FRAGMENT_SHADER, fs);
+        const prog = ctx.createProgram();
+        ctx.attachShader(prog, vShader);
+        ctx.attachShader(prog, fShader);
+        ctx.linkProgram(prog);
+        if (!ctx.getProgramParameter(prog, ctx.LINK_STATUS)) {
+            const info = ctx.getProgramInfoLog(prog);
             console.error("WebGL program link error:", info);
             alert(t('shaderAlert') + info);
             throw new Error("WebGL program link failed: " + info);
         }
 
-        positionLoc = gl.getAttribLocation(program, "a_position");
-        texCoordLoc = gl.getAttribLocation(program, "a_texCoord");
-        videoTexLoc = gl.getUniformLocation(program, "u_videoTex");
-        textTexLoc = gl.getUniformLocation(program, "u_textTex");
-        barRatioLoc = gl.getUniformLocation(program, "u_barRatio");
+        const posLoc = ctx.getAttribLocation(prog, "a_position");
+        const tcLoc = ctx.getAttribLocation(prog, "a_texCoord");
+        const vTexLoc = ctx.getUniformLocation(prog, "u_videoTex");
+        const tTexLoc = ctx.getUniformLocation(prog, "u_textTex");
+        const bRatioLoc = ctx.getUniformLocation(prog, "u_barRatio");
 
-        positionBuffer = gl.createBuffer();
-        gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
-        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+        const posBuf = ctx.createBuffer();
+        ctx.bindBuffer(ctx.ARRAY_BUFFER, posBuf);
+        ctx.bufferData(ctx.ARRAY_BUFFER, new Float32Array([
             -1.0, -1.0, 1.0, -1.0, -1.0, 1.0, 1.0, 1.0
-        ]), gl.STATIC_DRAW);
+        ]), ctx.STATIC_DRAW);
 
-        texCoordBuffer = gl.createBuffer();
-        gl.bindBuffer(gl.ARRAY_BUFFER, texCoordBuffer);
-        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([
+        const tcBuf = ctx.createBuffer();
+        ctx.bindBuffer(ctx.ARRAY_BUFFER, tcBuf);
+        ctx.bufferData(ctx.ARRAY_BUFFER, new Float32Array([
             0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0
-        ]), gl.STATIC_DRAW);
+        ]), ctx.STATIC_DRAW);
 
-        // VAO (Vertex Array Object) recording
-        vao = gl.createVertexArray();
-        gl.bindVertexArray(vao);
+        const vObj = ctx.createVertexArray();
+        ctx.bindVertexArray(vObj);
 
-        gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
-        gl.enableVertexAttribArray(positionLoc);
-        gl.vertexAttribPointer(positionLoc, 2, gl.FLOAT, false, 0, 0);
+        ctx.bindBuffer(ctx.ARRAY_BUFFER, posBuf);
+        ctx.enableVertexAttribArray(posLoc);
+        ctx.vertexAttribPointer(posLoc, 2, ctx.FLOAT, false, 0, 0);
 
-        gl.bindBuffer(gl.ARRAY_BUFFER, texCoordBuffer);
-        gl.enableVertexAttribArray(texCoordLoc);
-        gl.vertexAttribPointer(texCoordLoc, 2, gl.FLOAT, false, 0, 0);
+        ctx.bindBuffer(ctx.ARRAY_BUFFER, tcBuf);
+        ctx.enableVertexAttribArray(tcLoc);
+        ctx.vertexAttribPointer(tcLoc, 2, ctx.FLOAT, false, 0, 0);
 
-        gl.bindVertexArray(null);
+        ctx.bindVertexArray(null);
 
-        videoTexture = gl.createTexture();
-        gl.bindTexture(gl.TEXTURE_2D, videoTexture);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        const mkTex = () => {
+            const tex = ctx.createTexture();
+            ctx.bindTexture(ctx.TEXTURE_2D, tex);
+            ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_S, ctx.CLAMP_TO_EDGE);
+            ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_WRAP_T, ctx.CLAMP_TO_EDGE);
+            ctx.texParameteri(ctx.TEXTURE_2D, ctx.TEXTURE_MIN_FILTER, ctx.LINEAR);
+            return tex;
+        };
 
-        textTexture = gl.createTexture();
-        gl.bindTexture(gl.TEXTURE_2D, textTexture);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+        return {
+            canvas: targetCanvas,
+            gl: ctx,
+            program: prog,
+            vao: vObj,
+            videoTexLoc: vTexLoc,
+            textTexLoc: tTexLoc,
+            barRatioLoc: bRatioLoc,
+            videoTexture: mkTex(),
+            textTexture: mkTex(),
+            textTexInit: false,
+            videoTexInit: false,
+            videoTexW: 0,
+            videoTexH: 0,
+            cachedW: -1,
+            cachedH: -1
+        };
+    };
+
+    const cvs = document.querySelector("#videoCanvas");
+    const previewPipe = createGlPipeline(cvs);
+    const gl = previewPipe ? previewPipe.gl : null;
+    const hasWebGL = !!previewPipe;
+    let activeExportPipe = null;
+
+    if (!hasWebGL) {
+        alert(t('webglAlert'));
     }
 
     // Offscreen Canvas for Text Rendering
@@ -207,6 +217,20 @@
         cachedCanvasWidth = -1;
         cachedCanvasHeight = -1;
         textTextureInitialized = false;
+        if (previewPipe) {
+            previewPipe.cachedW = -1;
+            previewPipe.cachedH = -1;
+            previewPipe.textTexInit = false;
+        }
+    };
+
+    const disposeExportPipe = () => {
+        if (!activeExportPipe) return;
+        try {
+            const loseExt = activeExportPipe.gl.getExtension('WEBGL_lose_context');
+            if (loseExt) loseExt.loseContext();
+        } catch (_) { }
+        activeExportPipe = null;
     };
 
     const sharedTextEncoder = new TextEncoder();
@@ -699,13 +723,16 @@
 
     applyLang(true);
 
-    const getBestSupportedCodec = async (type, width, height, bitrate, framerate) => {
+    const getBestSupportedCodec = async (type, width, height, bitrate, framerate, hardwareAcceleration = 'prefer-hardware') => {
         const avcCandidates = [
             'avc1.640033',
             'avc1.64002a',
+            'avc1.640028',
             'avc1.4d0033',
             'avc1.4d002a',
-            'avc1.4DE028'
+            'avc1.4d0028',
+            'avc1.4DE028',
+            'avc1.42E028'
         ];
         const hevcCandidates = [
             'hvc1.1.6.L150.B0',
@@ -713,18 +740,25 @@
         ];
 
         const candidates = type === 'hevc' ? hevcCandidates : avcCandidates;
+        // 特斯拉记录仪常见 36fps，部分浏览器硬件编码器探测会拒绝非标准 36fps，回退 30fps / 省略 framerate 探测
+        const fpsCandidates = framerate === 30 ? [30, undefined] : [framerate, 30, undefined];
 
-        for (const codec of candidates) {
-            try {
-                const support = await VideoEncoder.isConfigSupported({
-                    codec, width, height, bitrate, framerate
-                });
-                if (support.supported) {
-                    console.log(`已选择支持的编码格式: ${codec} (分辨率: ${width}x${height})`);
-                    return codec;
+        for (const probeFps of fpsCandidates) {
+            const probeBitrate = (probeFps && framerate && probeFps !== framerate)
+                ? Math.round(bitrate * (probeFps / framerate))
+                : bitrate;
+            for (const codec of candidates) {
+                try {
+                    const cfg = { codec, width, height, bitrate: probeBitrate, hardwareAcceleration };
+                    if (probeFps !== undefined) cfg.framerate = probeFps;
+                    const support = await VideoEncoder.isConfigSupported(cfg);
+                    if (support.supported) {
+                        console.log(`已选择支持的编码格式: ${codec} (${hardwareAcceleration}, 分辨率: ${width}x${height}, 码率: ${(probeBitrate / 1e6).toFixed(1)}Mbps, ${probeFps ?? 'auto'}fps)`);
+                        return { codec, hardwareAcceleration, framerate: probeFps, bitrate: probeBitrate };
+                    }
+                } catch (e) {
+                    console.warn(`检测编码格式 ${codec} 出错:`, e);
                 }
-            } catch (e) {
-                console.warn(`检测编码格式 ${codec} 出错:`, e);
             }
         }
         return null;
@@ -747,6 +781,15 @@
         compositeSplitBelow = layout.splitBelow;
         console.log(`导出直接降采样：${inWidth}×${inHeight} → ${exportWidth}×${exportHeight}`);
 
+        // 离屏导出画布（不挂载 DOM，避免在屏合成器 60Hz VSync 节流测试）
+        disposeExportPipe();
+        const exportCanvas = document.createElement('canvas');
+        exportCanvas.width = exportWidth;
+        exportCanvas.height = exportHeight;
+        activeExportPipe = createGlPipeline(exportCanvas) || previewPipe;
+        const targetExportCvs = activeExportPipe.canvas;
+        console.log(`[合成管线] 使用${activeExportPipe !== previewPipe ? '离屏(detached)' : '在屏'} WebGL 画布`);
+
         // 仅在分辨率变化时重置画布（重置会清空内容）；分辨率不变则保留预览帧，避免合成开头黑屏闪烁
         if (cvs.width !== exportWidth || cvs.height !== exportHeight) {
             cvs.width = exportWidth;
@@ -755,18 +798,34 @@
         resetCanvasCache();
 
         let encoderCodec = "";
+        let encoderHwAccel = "no-preference";
+        let encoderFps = exportFps;
+        let encoderBitrate = targetBitrate;
         let muxerCodec = "avc";
 
+        // HEVC 仅在硬件编码可用时才选用；否则回落 AVC，避免软编 HEVC 严重卡顿
         if (isHEVC) {
-            const candidateCodec = await getBestSupportedCodec('hevc', exportWidth, exportHeight, targetBitrate, exportFps);
-            if (candidateCodec) {
-                encoderCodec = candidateCodec;
+            const hevcPick = await getBestSupportedCodec('hevc', exportWidth, exportHeight, targetBitrate, exportFps, 'prefer-hardware');
+            if (hevcPick) {
+                encoderCodec = hevcPick.codec;
+                encoderHwAccel = hevcPick.hardwareAcceleration;
+                encoderFps = hevcPick.framerate;
+                encoderBitrate = hevcPick.bitrate;
                 muxerCodec = "hevc";
             }
         }
 
         if (!encoderCodec) {
-            encoderCodec = (await getBestSupportedCodec('avc', exportWidth, exportHeight, targetBitrate, exportFps)) || 'avc1.4DE028';
+            const avcPick = (await getBestSupportedCodec('avc', exportWidth, exportHeight, targetBitrate, exportFps, 'prefer-hardware'))
+                || (await getBestSupportedCodec('avc', exportWidth, exportHeight, targetBitrate, exportFps, 'no-preference'));
+            if (avcPick) {
+                encoderCodec = avcPick.codec;
+                encoderHwAccel = avcPick.hardwareAcceleration;
+                encoderFps = avcPick.framerate;
+                encoderBitrate = avcPick.bitrate;
+            } else {
+                encoderCodec = 'avc1.4DE028';
+            }
             muxerCodec = "avc";
         }
 
@@ -784,10 +843,13 @@
                 if (onEncoderError) onEncoderError(e);
             }
         });
-        encoder.configure({
+        const encoderConfig = {
             codec: encoderCodec, width: exportWidth, height: exportHeight,
-            bitrate: targetBitrate, framerate: exportFps
-        });
+            bitrate: encoderBitrate,
+            hardwareAcceleration: encoderHwAccel
+        };
+        if (encoderFps !== undefined) encoderConfig.framerate = encoderFps;
+        encoder.configure(encoderConfig);
     };
 
     const maybeEncode = (frame, options = {}) => {
@@ -876,12 +938,23 @@
             const waitForFrameProcessed = () => new Promise(r => { frameProcessedResolve = r; });
 
             const frameDurationUs = Math.round(1000000 / activeFps);
-            const keyframeInterval = Math.max(1, Math.round(activeFps / 2));
+            // 每 2 秒插入一个关键帧（此前每 0.5 秒一个 I 帧，编码压力和体积都偏大）
+            const keyframeInterval = Math.max(1, Math.round(activeFps * 2));
 
             currentStatusKey = 'statusSynthesizing'; currentStatusArg = null; currentStatusIsRec = true;
             updateStatus(t('statusSynthesizing'), true);
 
             let lastUiUpdateTs = 0;
+            const synthStats = {
+                startTs: performance.now(),
+                frames: 0,
+                drawMs: 0,
+                encodeMs: 0,
+                loadMs: 0,
+                waitMs: 0,
+                decWaitCount: 0,
+                encWaitCount: 0
+            };
 
             await new Promise(async (resolve, reject) => {
                 const cleanup = () => { onEncoderError = null; };
@@ -892,20 +965,20 @@
                 };
                 onEncoderError = failSynthesis;
 
-                // 基于 dequeue 事件 + 短超时退避等待背压释放，避免 MessageChannel 高频空转
-                const waitForQueueDrain = (decoder) => new Promise((done) => {
+                // 仅监听当前真正超限的队列（decoder 或 encoder）的 dequeue 事件，避免另一侧无关唤醒
+                const waitForQueueDrain = (decoder, waitDecode, waitEncode) => new Promise((done) => {
                     let settled = false;
                     const finish = () => {
                         if (settled) return;
                         settled = true;
                         clearTimeout(timer);
-                        if (decoder && decoder.removeEventListener) decoder.removeEventListener('dequeue', finish);
-                        if (encoder && encoder.removeEventListener) encoder.removeEventListener('dequeue', finish);
+                        if (waitDecode && decoder && decoder.removeEventListener) decoder.removeEventListener('dequeue', finish);
+                        if (waitEncode && encoder && encoder.removeEventListener) encoder.removeEventListener('dequeue', finish);
                         done();
                     };
-                    const timer = setTimeout(finish, 12);
-                    if (decoder && decoder.addEventListener) decoder.addEventListener('dequeue', finish, { once: true });
-                    if (encoder && encoder.addEventListener) encoder.addEventListener('dequeue', finish, { once: true });
+                    const timer = setTimeout(finish, 20);
+                    if (waitDecode && decoder && decoder.addEventListener) decoder.addEventListener('dequeue', finish, { once: true });
+                    if (waitEncode && encoder && encoder.addEventListener) encoder.addEventListener('dequeue', finish, { once: true });
                 });
 
                 const processClip = async (clip, clipOrdinal) => {
@@ -923,22 +996,28 @@
                                 if (!isRecording || clipAborted) return;
                                 const timeSec = frame.timestamp / 1000000;
                                 if (timeSec >= skipBefore) {
-                                    drawFrame(timeSec, frame);
+                                    const exportPipe = activeExportPipe || previewPipe;
+                                    const tDraw0 = performance.now();
+                                    drawFrame(timeSec, frame, exportPipe);
+                                    const tDraw1 = performance.now();
+                                    synthStats.drawMs += (tDraw1 - tDraw0);
 
                                     if (encoder && encoder.state === 'configured') {
                                         const pts = Math.round(frameCount * frameDurationUs);
                                         const forceKeyFrame = (frameCount % keyframeInterval) === 0;
 
-                                        const outFrame = new VideoFrame(cvs, {
+                                        const outFrame = new VideoFrame(exportPipe.canvas, {
                                             timestamp: pts,
                                             duration: frameDurationUs
                                         });
                                         maybeEncode(outFrame, { keyFrame: forceKeyFrame });
                                         outFrame.close();
+                                        synthStats.encodeMs += (performance.now() - tDraw1);
                                         frameCount++;
+                                        synthStats.frames++;
 
                                         const now = performance.now();
-                                        if (now - lastUiUpdateTs > 100) {
+                                        if (now - lastUiUpdateTs > 33) {
                                             lastUiUpdateTs = now;
                                             const gt = mergedOffsets[clipOrdinal] + timeSec;
                                             currentStatusKey = 'statusSynthesizingProgress';
@@ -947,7 +1026,11 @@
                                             statusText.textContent = t('statusSynthesizingProgress', currentStatusArg)
                                                 + (isMerge ? ` (${clipOrdinal + 1}/${clips.length})` : '');
                                             timeSlider.value = globalTimeToSlider(gt);
-                                            timeDisplay.textContent = `${formatTime(gt)} / ${formatTime(mergedTotalDuration)}`;
+                                            const tdStr = `${formatTime(gt)} / ${formatTime(mergedTotalDuration)}`;
+                                            if (tdStr !== lastTimeDisplayStr) {
+                                                lastTimeDisplayStr = tdStr;
+                                                timeDisplay.textContent = tdStr;
+                                            }
                                         }
                                     }
                                 }
@@ -988,6 +1071,7 @@
                             }
                         }
 
+                        let lastUiYieldTs = performance.now();
                         for (let i = startIdx; i < samples.length; i++) {
                             if (!isRecording || clipAborted || decoder.state !== 'configured') break;
 
@@ -1000,13 +1084,22 @@
                             }
                             hasSeenKeyFrame = true;
 
-                            while (isRecording && !clipAborted && decoder.state === 'configured'
-                                && (decoder.decodeQueueSize > 8 || (encoder && encoder.encodeQueueSize > 8))) {
-                                await waitForQueueDrain(decoder);
+                            while (isRecording && !clipAborted && decoder.state === 'configured') {
+                                const waitDecode = decoder.decodeQueueSize > 16;
+                                const waitEncode = !!(encoder && encoder.encodeQueueSize > 12);
+                                if (!waitDecode && !waitEncode) break;
+                                const tW0 = performance.now();
+                                await waitForQueueDrain(decoder, waitDecode, waitEncode);
+                                synthStats.waitMs += (performance.now() - tW0);
+                                if (waitDecode) synthStats.decWaitCount++;
+                                if (waitEncode) synthStats.encWaitCount++;
+                                lastUiYieldTs = performance.now();
                             }
                             if (!isRecording || clipAborted || decoder.state !== 'configured') break;
 
+                            const tL0 = performance.now();
                             const sampleData = await s.loadData();
+                            synthStats.loadMs += (performance.now() - tL0);
                             if (!sampleData) {
                                 console.warn(`样本 #${i} 超出文件范围，本段提前结束`);
                                 break;
@@ -1017,6 +1110,12 @@
                                 duration: s.duration,
                                 data: sampleData
                             }));
+
+                            // 即使队列未满，也定期让出宏任务给 UI 绘制与点击事件响应
+                            if (performance.now() - lastUiYieldTs > 12) {
+                                await DashcamHelpers.yieldToUi();
+                                lastUiYieldTs = performance.now();
+                            }
                         }
 
                         if (isRecording && !clipAborted && decoder.state === 'configured') {
@@ -1038,6 +1137,15 @@
                         await processClip(clips[clipOrdinal], clipOrdinal);
                     }
                     if (isRecording) {
+                        const elapsedSec = Math.max(0.001, (performance.now() - synthStats.startTs) / 1000);
+                        const n = Math.max(1, synthStats.frames);
+                        console.log(
+                            `[合成耗时] ${synthStats.frames} 帧 / ${elapsedSec.toFixed(2)}s (${(synthStats.frames / elapsedSec).toFixed(1)} fps) | ` +
+                            `drawFrame均值: ${(synthStats.drawMs / n).toFixed(2)}ms | ` +
+                            `VideoFrame+encode均值: ${(synthStats.encodeMs / n).toFixed(2)}ms | ` +
+                            `loadData累计: ${synthStats.loadMs.toFixed(0)}ms | ` +
+                            `背压等待累计: ${synthStats.waitMs.toFixed(0)}ms (decode:${synthStats.decWaitCount}次, encode:${synthStats.encWaitCount}次)`
+                        );
                         currentClipContext = refClip;
                         cleanup();
                         await stopRecording();
@@ -1138,7 +1246,8 @@
                 compositeSplitBelow = layout.splitBelow;
                 resetCanvasCache();
             }
-            // 释放各片段解析器的顺序预读缓冲（每个最多 1MB）
+            // 释放各片段解析器的顺序预读缓冲（每个最多 1MB）与离屏导出上下文
+            disposeExportPipe();
             for (const c of clips) { if (c.parser) c.parser.releaseReadBuffer(); }
             stopInProgress = false;
             updateStartButtonState(); stopRecBtn.disabled = true;
@@ -1147,25 +1256,29 @@
     };
 
     // --- WebGL Render Loop ---
-    const drawFrame = (forcedTime = null, sourceFrame = null) => {
-        if (!hasWebGL) return;
+    const drawFrame = (forcedTime = null, sourceFrame = null, pipe = previewPipe) => {
+        if (!hasWebGL || !pipe) return;
         const source = sourceFrame || vid;
         if (!source || (!sourceFrame && source.readyState < 2)) return;
 
+        const targetCvs = pipe.canvas;
+        const pgl = pipe.gl;
         const currentTime = forcedTime ?? vid.currentTime;
         // setupPreview 在创建 <video> 之前就已设置 currentClipContext，能走到这里它必然非空
         const ctx = currentClipContext;
 
         // 1. Sync dimensions & Text Canvas sizing
-        if (cvs.width !== cachedCanvasWidth || cvs.height !== cachedCanvasHeight) {
-            cachedCanvasWidth = cvs.width;
-            cachedCanvasHeight = cvs.height;
-            gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
+        if (targetCvs.width !== pipe.cachedW || targetCvs.height !== pipe.cachedH) {
+            pipe.cachedW = targetCvs.width;
+            pipe.cachedH = targetCvs.height;
+            cachedCanvasWidth = targetCvs.width;
+            cachedCanvasHeight = targetCvs.height;
+            pgl.viewport(0, 0, pgl.drawingBufferWidth, pgl.drawingBufferHeight);
 
             // 与 getCompositeLayout 共用同一算法，保证绘制条高 == 布局预留条高
-            const { fontSize, barHeight } = computeBarMetrics(cvs.width);
+            const { fontSize, barHeight } = computeBarMetrics(targetCvs.width);
             cachedFontSize = fontSize;
-            textCanvas.width = cvs.width;
+            textCanvas.width = targetCvs.width;
             textCanvas.height = barHeight;
             compositeBarHeight = barHeight;
 
@@ -1187,7 +1300,7 @@
                 unitW: textCtx.measureText(" km/h").width
             };
 
-            textTextureInitialized = false;
+            pipe.textTexInit = false;
             lastRenderedTimeStr = "";
         }
 
@@ -1245,26 +1358,22 @@
         }
 
         // 3. Update Text Texture ONLY if strings changed
+        let textDirty = false;
         if (timeStr !== lastRenderedTimeStr || seiText !== lastRenderedSeiStr) {
+            textDirty = true;
             const bgH = textCanvas.height;
             textCtx.clearRect(0, 0, textCanvas.width, bgH);
 
             const pad = cachedFontSize * 0.5;
             const innerLeft = pad;
-            const innerRight = cvs.width - pad;
+            const innerRight = targetCvs.width - pad;
 
             textCtx.fillStyle = '#1a1a1a';
-            textCtx.fillRect(0, 0, cvs.width, bgH);
+            textCtx.fillRect(0, 0, targetCvs.width, bgH);
 
             const centerY = bgH * 0.5;
             textCtx.font = `400 ${cachedFontSize}px ${fontStack}`;
-            const textCenterY = TelemetryRenderer.getVisualTextY(textCtx, centerY, "0");
             const seiGap = cachedFontSize * 1.5;
-
-            // Date/Time
-            textCtx.fillStyle = '#d1d1d1';
-            textCtx.textAlign = 'left';
-            textCtx.fillText(timeStr, innerLeft, textCenterY);
 
             const L = cachedLayout;
             const apSlotW = L.apSlotW;
@@ -1278,7 +1387,7 @@
             const speedSlotW = digitSlotW + unitW;
             const timeStrWidth = textCtx.measureText(timeStr).width;
             const totalRequiredW = pad * 2 + timeStrWidth + speedSlotW + gearSlotW + blinkerSlotW + brakeSlotW + accelSlotW + apSlotW + seiGap * 6;
-            const drawScale = totalRequiredW > cvs.width && totalRequiredW > 0 ? (cvs.width / totalRequiredW) : 1;
+            const drawScale = totalRequiredW > targetCvs.width && totalRequiredW > 0 ? (targetCvs.width / totalRequiredW) : 1;
             const effFont = cachedFontSize * drawScale;
             const effGap = seiGap * drawScale;
 
@@ -1314,59 +1423,61 @@
 
             lastRenderedTimeStr = timeStr;
             lastRenderedSeiStr = seiText;
+        }
 
-            gl.activeTexture(gl.TEXTURE1);
-            gl.bindTexture(gl.TEXTURE_2D, textTexture);
-            gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+        if (textDirty || !pipe.textTexInit) {
+            pgl.activeTexture(pgl.TEXTURE1);
+            pgl.bindTexture(pgl.TEXTURE_2D, pipe.textTexture);
+            pgl.pixelStorei(pgl.UNPACK_FLIP_Y_WEBGL, false);
 
-            if (!textTextureInitialized) {
-                gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, textCanvas);
-                textTextureInitialized = true;
+            if (!pipe.textTexInit) {
+                pgl.texImage2D(pgl.TEXTURE_2D, 0, pgl.RGBA, pgl.RGBA, pgl.UNSIGNED_BYTE, textCanvas);
+                pipe.textTexInit = true;
             } else {
-                gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, textCanvas);
+                pgl.texSubImage2D(pgl.TEXTURE_2D, 0, 0, 0, pgl.RGBA, pgl.UNSIGNED_BYTE, textCanvas);
             }
         }
 
         // 4. Upload Video Frame
-        gl.activeTexture(gl.TEXTURE0);
-        gl.bindTexture(gl.TEXTURE_2D, videoTexture);
+        pgl.activeTexture(pgl.TEXTURE0);
+        pgl.bindTexture(pgl.TEXTURE_2D, pipe.videoTexture);
         // texImage2D 每帧都会重新分配纹理存储，代价很高；
         // 首次（或源尺寸变化时）分配一次，之后用 texSubImage2D 原地更新。
         const srcW = sourceFrame ? (sourceFrame.displayWidth || sourceFrame.codedWidth) : source.videoWidth;
         const srcH = sourceFrame ? (sourceFrame.displayHeight || sourceFrame.codedHeight) : source.videoHeight;
-        if (!videoTextureInitialized || videoTexWidth !== srcW || videoTexHeight !== srcH) {
-            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
-            videoTextureInitialized = true;
-            videoTexWidth = srcW;
-            videoTexHeight = srcH;
+        if (!pipe.videoTexInit || pipe.videoTexW !== srcW || pipe.videoTexH !== srcH) {
+            pgl.texImage2D(pgl.TEXTURE_2D, 0, pgl.RGBA, pgl.RGBA, pgl.UNSIGNED_BYTE, source);
+            pipe.videoTexInit = true;
+            pipe.videoTexW = srcW;
+            pipe.videoTexH = srcH;
         } else {
-            gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, source);
+            pgl.texSubImage2D(pgl.TEXTURE_2D, 0, 0, 0, pgl.RGBA, pgl.UNSIGNED_BYTE, source);
         }
 
         // 5. Render WebGL Composite
-        gl.useProgram(program);
-        gl.bindVertexArray(vao);
+        pgl.useProgram(pipe.program);
+        pgl.bindVertexArray(pipe.vao);
 
-        gl.uniform1i(videoTexLoc, 0);
-        gl.uniform1i(textTexLoc, 1);
+        pgl.uniform1i(pipe.videoTexLoc, 0);
+        pgl.uniform1i(pipe.textTexLoc, 1);
 
         if (compositeSplitBelow) {
-            const videoViewportHeight = Math.max(1, gl.drawingBufferHeight - compositeBarHeight);
-            gl.viewport(0, compositeBarHeight, gl.drawingBufferWidth, videoViewportHeight);
-            gl.uniform1f(barRatioLoc, 0.0);
-            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+            const videoViewportHeight = Math.max(1, pgl.drawingBufferHeight - compositeBarHeight);
+            pgl.viewport(0, compositeBarHeight, pgl.drawingBufferWidth, videoViewportHeight);
+            pgl.uniform1f(pipe.barRatioLoc, 0.0);
+            pgl.drawArrays(pgl.TRIANGLE_STRIP, 0, 4);
 
-            gl.viewport(0, 0, gl.drawingBufferWidth, compositeBarHeight);
-            gl.uniform1f(barRatioLoc, 1.0);
-            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+            pgl.viewport(0, 0, pgl.drawingBufferWidth, compositeBarHeight);
+            pgl.uniform1f(pipe.barRatioLoc, 1.0);
+            pgl.drawArrays(pgl.TRIANGLE_STRIP, 0, 4);
         } else {
-            const barRatio = cachedCanvasHeight > 0 ? (textCanvas.height / cachedCanvasHeight) : 0;
-            gl.uniform1f(barRatioLoc, barRatio);
-            gl.viewport(0, 0, gl.drawingBufferWidth, gl.drawingBufferHeight);
-            gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+            const barRatio = pipe.cachedH > 0 ? (textCanvas.height / pipe.cachedH) : 0;
+            pgl.uniform1f(pipe.barRatioLoc, barRatio);
+            pgl.viewport(0, 0, pgl.drawingBufferWidth, pgl.drawingBufferHeight);
+            pgl.drawArrays(pgl.TRIANGLE_STRIP, 0, 4);
         }
 
-        gl.bindVertexArray(null);
+        pgl.bindVertexArray(null);
     };
 
     let lastVidTime = -1;

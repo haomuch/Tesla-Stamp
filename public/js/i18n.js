@@ -57,7 +57,15 @@ const i18n = {
     }
 };
 
-let currentLang = localStorage.getItem('tesla_dashcam_lang') || 'zh';
+const LANG_STORAGE_KEY = 'tesla_dashcam_lang';
+const safeGetStorage = (key) => {
+    try { return localStorage.getItem(key); } catch (_) { return null; }
+};
+const safeSetStorage = (key, value) => {
+    try { localStorage.setItem(key, value); } catch (_) { }
+};
+
+let currentLang = safeGetStorage(LANG_STORAGE_KEY) || 'zh';
 
 let currentStatusKey = 'statusWaiting';
 let currentStatusArg = null;
@@ -145,7 +153,7 @@ const applyLang = (skipTransition = false) => {
 const setLang = (lang) => {
     if (lang === currentLang) return;
     currentLang = lang;
-    localStorage.setItem('tesla_dashcam_lang', currentLang);
+    safeSetStorage(LANG_STORAGE_KEY, currentLang);
     applyLang();
 };
 

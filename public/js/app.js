@@ -86,6 +86,10 @@
         out vec4 outColor;
         
         void main() {
+            if (u_barRatio >= 1.0) {
+                outColor = texture(u_textTex, v_texCoord);
+                return;
+            }
             vec4 vidColor = texture(u_videoTex, v_texCoord);
             vec4 textColor = vec4(0.0);
             
@@ -194,6 +198,18 @@
     let currentVideoUrl = null;
     let compositeBarHeight = 0;
     let compositeSplitBelow = false;
+    let activeWxBridgeHandler = null;
+    let firstPlayTimeoutId = null;
+    let doneStatusTimeoutId = null;
+    let lastTimeDisplayStr = "";
+
+    const resetCanvasCache = () => {
+        cachedCanvasWidth = -1;
+        cachedCanvasHeight = -1;
+        textTextureInitialized = false;
+    };
+
+    const sharedTextEncoder = new TextEncoder();
 
     let enumFields = null;
     let eventLocation = null;
@@ -234,6 +250,14 @@
     };
 
     const createFreshVideo = () => {
+        if (firstPlayTimeoutId !== null) {
+            clearTimeout(firstPlayTimeoutId);
+            firstPlayTimeoutId = null;
+        }
+        if (activeWxBridgeHandler) {
+            document.removeEventListener('WeixinJSBridgeReady', activeWxBridgeHandler);
+            activeWxBridgeHandler = null;
+        }
         const old = document.getElementById("hiddenVideo");
         if (old) {
             old.pause();
@@ -294,10 +318,12 @@
      * 先确定最终画布宽度，再用该宽度求条高，保证与 drawFrame 中 computeBarMetrics(cvs.width) 完全一致。
      */
     const getCompositeLayout = (videoWidth, videoHeight, maxWidth = 0) => {
-        const splitBelow = (videoWidth / videoHeight) > 1.5;
-        const scale = maxWidth > 0 && videoWidth > maxWidth ? maxWidth / videoWidth : 1;
-        const width = makeEvenDimension(videoWidth * scale);
-        const frameHeight = makeEvenDimension(videoHeight * scale);
+        const safeW = Math.max(2, videoWidth || 2);
+        const safeH = Math.max(2, videoHeight || 2);
+        const splitBelow = (safeW / safeH) > 1.5;
+        const scale = maxWidth > 0 && safeW > maxWidth ? maxWidth / safeW : 1;
+        const width = makeEvenDimension(safeW * scale);
+        const frameHeight = makeEvenDimension(safeH * scale);
         const barHeight = computeBarMetrics(width).barHeight;
         return {
             width,
@@ -391,7 +417,7 @@
     };
 
     const buildLocationMetaBox = (isoStr) => {
-        const enc = new TextEncoder();
+        const enc = sharedTextEncoder;
         const keyNameBytes = enc.encode('com.apple.quicktime.location.ISO6709');
         const valBytes = enc.encode(isoStr);
 
@@ -452,7 +478,7 @@
     };
 
     const buildLocationUdtaBox = (isoStr) => {
-        const enc = new TextEncoder();
+        const enc = sharedTextEncoder;
         const valBytes = enc.encode(isoStr);
 
         const xyzBoxSize = 12 + valBytes.length;
@@ -474,34 +500,45 @@
         return buf;
     };
 
+    const readBoxHeader = (view, offset, end) => {
+        if (offset + 8 > end) return null;
+        let boxSize = view.getUint32(offset);
+        const boxType = view.getUint32(offset + 4);
+        let headerSize = 8;
+        if (boxSize === 1) {
+            if (offset + 16 > end) return null;
+            const high = view.getUint32(offset + 8);
+            const low = view.getUint32(offset + 12);
+            boxSize = Number((BigInt(high) << 32n) | BigInt(low));
+            headerSize = 16;
+        } else if (boxSize === 0) {
+            boxSize = end - offset;
+        }
+        if (!Number.isFinite(boxSize) || boxSize < headerSize || offset + boxSize > end) return null;
+        return { boxSize, boxType, headerSize };
+    };
+
     const patchMp4Metadata = (buffer, creationTime, location = null) => {
-        const workBuffer = buffer instanceof ArrayBuffer ? buffer : buffer.buffer;
-        const view = new DataView(workBuffer);
+        const isBuffer = buffer instanceof ArrayBuffer;
+        const workBuffer = isBuffer ? buffer : buffer.buffer;
+        const byteOffset = isBuffer ? 0 : buffer.byteOffset;
+        const byteLength = isBuffer ? buffer.byteLength : buffer.byteLength;
+        const view = new DataView(workBuffer, byteOffset, byteLength);
 
         let moovInfo = null;
         let mdatInfo = null;
         let pos = 0;
 
-        while (pos + 8 <= workBuffer.byteLength) {
-            let boxSize = view.getUint32(pos);
-            const boxType = view.getUint32(pos + 4);
-            let headerSize = 8;
-            if (boxSize === 1 && pos + 16 <= workBuffer.byteLength) {
-                const high = view.getUint32(pos + 8);
-                const low = view.getUint32(pos + 12);
-                boxSize = Number((BigInt(high) << 32n) | BigInt(low));
-                headerSize = 16;
-            } else if (boxSize === 0) {
-                boxSize = workBuffer.byteLength - pos;
-            }
-            if (boxSize < 8 || pos + boxSize > workBuffer.byteLength) break;
+        while (pos + 8 <= byteLength) {
+            const hdr = readBoxHeader(view, pos, byteLength);
+            if (!hdr) break;
 
-            if (boxType === 0x6D6F6F76) {
-                moovInfo = { start: pos, end: pos + boxSize, size: boxSize, headerSize };
-            } else if (boxType === 0x6D646174) {
-                mdatInfo = { start: pos, size: boxSize };
+            if (hdr.boxType === 0x6D6F6F76) {
+                moovInfo = { start: pos, end: pos + hdr.boxSize, size: hdr.boxSize, headerSize: hdr.headerSize };
+            } else if (hdr.boxType === 0x6D646174 && !mdatInfo) {
+                mdatInfo = { start: pos, size: hdr.boxSize };
             }
-            pos += boxSize;
+            pos += hdr.boxSize;
         }
 
         // 1. 原位修补创建时间（mvhd, tkhd, mdhd 均位于 moov 内部，仅扫描 moov 结构大幅减少开销）
@@ -520,20 +557,10 @@
             const patchBoxes = (start, end) => {
                 let offset = start;
                 while (offset + 8 <= end) {
-                    let boxSize = view.getUint32(offset);
-                    const boxType = view.getUint32(offset + 4);
-                    let headerSize = 8;
-                    if (boxSize === 1 && offset + 16 <= end) {
-                        const high = view.getUint32(offset + 8);
-                        const low = view.getUint32(offset + 12);
-                        boxSize = Number((BigInt(high) << 32n) | BigInt(low));
-                        headerSize = 16;
-                    } else if (boxSize === 0) {
-                        boxSize = end - offset;
-                    }
-                    if (boxSize < headerSize || offset + boxSize > end) break;
+                    const hdr = readBoxHeader(view, offset, end);
+                    if (!hdr) break;
 
-                    if (targets.has(boxType)) {
+                    if (targets.has(hdr.boxType)) {
                         const version = view.getUint8(offset + 8);
                         const dataOffset = offset + 12;
                         if (version === 0 && dataOffset + 8 <= end) {
@@ -545,17 +572,17 @@
                             view.setBigUint64(dataOffset, bigCreationTime);
                             view.setBigUint64(dataOffset + 8, bigCreationTime);
                         }
-                    } else if (containers.has(boxType)) {
-                        patchBoxes(offset + headerSize, offset + boxSize);
+                    } else if (containers.has(hdr.boxType)) {
+                        patchBoxes(offset + hdr.headerSize, offset + hdr.boxSize);
                     }
-                    offset += boxSize;
+                    offset += hdr.boxSize;
                 }
             };
 
             if (moovInfo) {
                 patchBoxes(moovInfo.start + moovInfo.headerSize, moovInfo.end);
             } else {
-                patchBoxes(0, workBuffer.byteLength);
+                patchBoxes(0, byteLength);
             }
         }
 
@@ -575,32 +602,27 @@
                 const isMdatAfterMoov = mdatInfo && mdatInfo.start > moovInfo.start;
 
                 if (isMdatAfterMoov) {
+                    let overflowDetected = false;
                     const adjustChunkOffsets = (start, end) => {
                         let offset = start;
                         while (offset + 8 <= end) {
-                            let boxSize = view.getUint32(offset);
-                            const boxType = view.getUint32(offset + 4);
-                            let headerSize = 8;
-                            if (boxSize === 1 && offset + 16 <= end) {
-                                const high = view.getUint32(offset + 8);
-                                const low = view.getUint32(offset + 12);
-                                boxSize = Number((BigInt(high) << 32n) | BigInt(low));
-                                headerSize = 16;
-                            } else if (boxSize === 0) {
-                                boxSize = end - offset;
-                            }
-                            if (boxSize < headerSize || offset + boxSize > end) break;
+                            const hdr = readBoxHeader(view, offset, end);
+                            if (!hdr) break;
 
-                            if (boxType === 0x7374636F) {
+                            if (hdr.boxType === 0x7374636F) {
                                 const entryCount = view.getUint32(offset + 12);
                                 for (let i = 0; i < entryCount; i++) {
                                     const entryOffset = offset + 16 + i * 4;
                                     if (entryOffset + 4 <= end) {
                                         const oldVal = view.getUint32(entryOffset);
+                                        if (oldVal + deltaSize > 0xFFFFFFFF) {
+                                            overflowDetected = true;
+                                            return;
+                                        }
                                         view.setUint32(entryOffset, oldVal + deltaSize);
                                     }
                                 }
-                            } else if (boxType === 0x636F3634) {
+                            } else if (hdr.boxType === 0x636F3634) {
                                 const entryCount = view.getUint32(offset + 12);
                                 for (let i = 0; i < entryCount; i++) {
                                     const entryOffset = offset + 16 + i * 8;
@@ -610,41 +632,54 @@
                                     }
                                 }
                             } else if (
-                                boxType === 0x6D6F6F76 ||
-                                boxType === 0x7472616B ||
-                                boxType === 0x6D646961 ||
-                                boxType === 0x6D696E66 ||
-                                boxType === 0x7374626C
+                                hdr.boxType === 0x6D6F6F76 ||
+                                hdr.boxType === 0x7472616B ||
+                                hdr.boxType === 0x6D646961 ||
+                                hdr.boxType === 0x6D696E66 ||
+                                hdr.boxType === 0x7374626C
                             ) {
-                                adjustChunkOffsets(offset + headerSize, offset + boxSize);
+                                adjustChunkOffsets(offset + hdr.headerSize, offset + hdr.boxSize);
+                                if (overflowDetected) return;
                             }
-                            offset += boxSize;
+                            offset += hdr.boxSize;
                         }
                     };
                     adjustChunkOffsets(moovInfo.start + moovInfo.headerSize, moovInfo.end);
+                    if (overflowDetected) {
+                        console.warn('stco chunk offset 溢出 32 位，已跳过 GPS 元数据写入');
+                        extraBytes = null;
+                    }
                 }
 
-                // 原位更新 moov 大小
-                view.setUint32(moovInfo.start, moovInfo.size + deltaSize);
+                // 原位更新 moov 大小（兼容 64 位 largesize header）
+                if (extraBytes) {
+                    const newMoovSize = moovInfo.size + deltaSize;
+                    if (moovInfo.headerSize === 16) {
+                        view.setBigUint64(moovInfo.start + 8, BigInt(newMoovSize));
+                    } else if (newMoovSize <= 0xFFFFFFFF) {
+                        view.setUint32(moovInfo.start, newMoovSize);
+                    } else {
+                        console.warn('moov 尺寸超出 32 位上限，已跳过 GPS 元数据写入');
+                        extraBytes = null;
+                    }
+                }
             }
         }
 
         // 3. 组装零拷贝 Blob（杜绝创建双倍超大 ArrayBuffer 避免移动端 OOM）
         let blobParts;
         if (extraBytes && moovInfo) {
-            if (moovInfo.end >= workBuffer.byteLength) {
-                // moov 位于文件末尾（fastStart: false 默认模式），直接拼接原 buffer 与尾部追加字节
-                blobParts = [workBuffer, extraBytes];
+            if (moovInfo.end >= byteLength) {
+                blobParts = [new Uint8Array(workBuffer, byteOffset, byteLength), extraBytes];
             } else {
-                // moov 位于文件前端（fastStart: true 模式），使用 Uint8Array 零拷贝视图切片
                 blobParts = [
-                    new Uint8Array(workBuffer, 0, moovInfo.end),
+                    new Uint8Array(workBuffer, byteOffset, moovInfo.end),
                     extraBytes,
-                    new Uint8Array(workBuffer, moovInfo.end)
+                    new Uint8Array(workBuffer, byteOffset + moovInfo.end, byteLength - moovInfo.end)
                 ];
             }
         } else {
-            blobParts = [workBuffer];
+            blobParts = [new Uint8Array(workBuffer, byteOffset, byteLength)];
         }
 
         return new Blob(blobParts, { type: 'video/mp4' });
@@ -692,7 +727,7 @@
                 console.warn(`检测编码格式 ${codec} 出错:`, e);
             }
         }
-        return candidates[candidates.length - 1];
+        return null;
     };
 
     /**
@@ -717,29 +752,21 @@
             cvs.width = exportWidth;
             cvs.height = exportHeight;
         }
-        cachedCanvasWidth = -1;
-        cachedCanvasHeight = -1;
-        textTextureInitialized = false;
+        resetCanvasCache();
 
         let encoderCodec = "";
         let muxerCodec = "avc";
 
         if (isHEVC) {
             const candidateCodec = await getBestSupportedCodec('hevc', exportWidth, exportHeight, targetBitrate, exportFps);
-            try {
-                const support = await VideoEncoder.isConfigSupported({
-                    codec: candidateCodec, width: exportWidth, height: exportHeight,
-                    bitrate: targetBitrate, framerate: exportFps
-                });
-                if (support.supported) {
-                    encoderCodec = candidateCodec;
-                    muxerCodec = "hevc";
-                }
-            } catch (e) { }
+            if (candidateCodec) {
+                encoderCodec = candidateCodec;
+                muxerCodec = "hevc";
+            }
         }
 
         if (!encoderCodec) {
-            encoderCodec = await getBestSupportedCodec('avc', exportWidth, exportHeight, targetBitrate, exportFps);
+            encoderCodec = (await getBestSupportedCodec('avc', exportWidth, exportHeight, targetBitrate, exportFps)) || 'avc1.4DE028';
             muxerCodec = "avc";
         }
 
@@ -770,10 +797,13 @@
     };
 
     const startRecording = async () => {
-        // 竞态防护：initRecorder 内部有多次 await（编码器能力检测），在此期间
-        // startRecBtn 尚未禁用、isRecording 尚未置位，重复点击会并发启动多个合成流程，
-        // 导致多个 VideoEncoder 写入同一个 muxer，输出文件损坏。
-        if (startRequestPending || isRecording) return;
+        // 竞态防护：initRecorder 内部有多次 await（编码器能力检测），stopRecording 内部有 flush 等待，
+        // 期间均禁止再次启动合成，避免多个编码器写入同一个 muxer 或状态互相覆盖。
+        if (startRequestPending || isRecording || stopInProgress) return;
+        if (doneStatusTimeoutId !== null) {
+            clearTimeout(doneStatusTimeoutId);
+            doneStatusTimeoutId = null;
+        }
         startRequestPending = true;
         try {
             if (clips.length === 0 || !checkCapabilities()) return;
@@ -781,7 +811,7 @@
             const refClip = clips[0];
             if (!isMerge && vid && vid.currentTime >= vid.duration) vid.currentTime = 0;
 
-            const isHEVC = refClip.config.codec === 'hevc';
+            const isHEVC = refClip.config.type === 'hevc';
             // 首段帧率即本次合成的基准帧率，编码器配置与 PTS 计算共用同一个值
             const activeFps = (refClip.fps > 10 && refClip.fps < 100) ? refClip.fps : 36;
             startRecBtn.disabled = true;
@@ -807,7 +837,17 @@
             // 首帧非关键帧时对齐到首个关键帧再绘制，并用 requestVideoFrameCallback 确保
             // 拿到的是「已呈现」的有效帧，而不是刚 seek 完尚未绘制的黑屏。
             const prefillTime = recordingStartTime;
+            let prefillCancelled = false;
+            let prefillSeekHandler = null;
+            const cancelPrefill = () => {
+                prefillCancelled = true;
+                if (vid && prefillSeekHandler) {
+                    vid.removeEventListener('seeked', prefillSeekHandler);
+                    prefillSeekHandler = null;
+                }
+            };
             const drawPrefill = () => {
+                if (prefillCancelled || isRecording) return;
                 try { if (vid && vid.readyState >= 2 && hasWebGL) drawFrame(prefillTime, vid); } catch (e) { }
             };
             if (vid && vid.readyState >= 2 && hasWebGL) {
@@ -815,15 +855,15 @@
                     if (vid.requestVideoFrameCallback) {
                         vid.requestVideoFrameCallback(drawPrefill);
                     } else {
-                        const onSeek = () => { vid.removeEventListener('seeked', onSeek); drawPrefill(); };
-                        vid.addEventListener('seeked', onSeek);
+                        prefillSeekHandler = () => { cancelPrefill(); drawPrefill(); };
+                        vid.addEventListener('seeked', prefillSeekHandler);
                     }
                     vid.currentTime = prefillTime;
                 } else {
                     drawPrefill();
-                    if (vid.requestVideoFrameCallback) vid.requestVideoFrameCallback(drawPrefill);
                 }
             }
+            cancelPrefill();
             isRecording = true;
             frameCount = 0; stopRecBtn.disabled = false;
             playPauseBtn.disabled = true; timeSlider.disabled = true;
@@ -845,20 +885,28 @@
 
             await new Promise(async (resolve, reject) => {
                 const cleanup = () => { onEncoderError = null; };
-                onEncoderError = (err) => { cleanup(); reject(err); };
+                const failSynthesis = (err) => {
+                    isRecording = false;
+                    cleanup();
+                    reject(err);
+                };
+                onEncoderError = failSynthesis;
 
-                const yieldMacrotask = (() => {
-                    const channel = new MessageChannel();
-                    const callbacks = [];
-                    channel.port1.onmessage = () => {
-                        const cb = callbacks.shift();
-                        if (cb) cb();
+                // 基于 dequeue 事件 + 短超时退避等待背压释放，避免 MessageChannel 高频空转
+                const waitForQueueDrain = (decoder) => new Promise((done) => {
+                    let settled = false;
+                    const finish = () => {
+                        if (settled) return;
+                        settled = true;
+                        clearTimeout(timer);
+                        if (decoder && decoder.removeEventListener) decoder.removeEventListener('dequeue', finish);
+                        if (encoder && encoder.removeEventListener) encoder.removeEventListener('dequeue', finish);
+                        done();
                     };
-                    return () => new Promise(r => {
-                        callbacks.push(r);
-                        channel.port2.postMessage(null);
-                    });
-                })();
+                    const timer = setTimeout(finish, 12);
+                    if (decoder && decoder.addEventListener) decoder.addEventListener('dequeue', finish, { once: true });
+                    if (encoder && encoder.addEventListener) encoder.addEventListener('dequeue', finish, { once: true });
+                });
 
                 const processClip = async (clip, clipOrdinal) => {
                     currentClipContext = clip;
@@ -866,14 +914,13 @@
                     const samples = clip.samples;
                     // 多段或拼接段的后续片段一律从头开始；仅首段单文件合成允许跳到录制起点
                     const skipBefore = (clipOrdinal > 0) ? 0 : recordingStartTime;
+                    let clipAborted = false;
 
                     const decoder = new VideoDecoder({
                         output: (frame) => {
                             pendingFramesCount++;
                             try {
-                                // 已停止：直接丢帧。close / 计数 / 信号统一交给 finally，
-                                // 此前这里手动做了一遍、finally 又做一遍，导致 pendingFramesCount 被双重递减变负。
-                                if (!isRecording) return;
+                                if (!isRecording || clipAborted) return;
                                 const timeSec = frame.timestamp / 1000000;
                                 if (timeSec >= skipBefore) {
                                     drawFrame(timeSec, frame);
@@ -893,91 +940,96 @@
                                         const now = performance.now();
                                         if (now - lastUiUpdateTs > 100) {
                                             lastUiUpdateTs = now;
+                                            const gt = mergedOffsets[clipOrdinal] + timeSec;
                                             currentStatusKey = 'statusSynthesizingProgress';
-                                            const relSec = (clip.videoStartTime - refClip.videoStartTime) / 1000 + timeSec;
-                                            currentStatusArg = relSec.toFixed(1);
+                                            currentStatusArg = gt.toFixed(1);
                                             currentStatusIsRec = true;
-                                        statusText.textContent = t('statusSynthesizingProgress', currentStatusArg)
-                                            + (isMerge ? ` (${clipOrdinal + 1}/${clips.length})` : '');
-                                        // 合成进度条跨段连续：全局时间 = 该段偏移 + 段内时间
-                                        const gt = mergedOffsets[clipOrdinal] + timeSec;
-                                        timeSlider.value = globalTimeToSlider(gt);
-                                        timeDisplay.textContent = `${formatTime(gt)} / ${formatTime(mergedTotalDuration)}`;
+                                            statusText.textContent = t('statusSynthesizingProgress', currentStatusArg)
+                                                + (isMerge ? ` (${clipOrdinal + 1}/${clips.length})` : '');
+                                            timeSlider.value = globalTimeToSlider(gt);
+                                            timeDisplay.textContent = `${formatTime(gt)} / ${formatTime(mergedTotalDuration)}`;
                                         }
                                     }
                                 }
                             } catch (e) {
-                                cleanup();
-                                reject(e);
+                                clipAborted = true;
+                                failSynthesis(e);
                             } finally {
                                 frame.close();
                                 pendingFramesCount--;
                                 frameProcessedSignal();
                             }
                         },
-                        error: (e) => { cleanup(); reject(e); }
+                        error: (e) => {
+                            clipAborted = true;
+                            failSynthesis(e);
+                        }
                     });
 
-                    decoder.configure({
-                        codec: config.codec,
-                        codedWidth: config.width,
-                        codedHeight: config.height,
-                        description: config.description,
-                        hardwareAcceleration: 'no-preference'
-                    });
+                    try {
+                        decoder.configure({
+                            codec: config.codec,
+                            codedWidth: config.width,
+                            codedHeight: config.height,
+                            description: config.description,
+                            hardwareAcceleration: 'no-preference'
+                        });
 
-                    // 解码起点：默认从头（首段首帧非关键帧时，由下方 hasSeenKeyFrame 跳过前导 delta 帧）；
-                    // 首段指定了录制起点时，回退到起点之前最近的关键帧
-                    let hasSeenKeyFrame = false;
-                    let startIdx = 0;
-                    if (clipOrdinal === 0 && recordingStartTime > 0) {
-                        const startTimeUs = recordingStartTime * 1000000;
-                        let lastKeyIdx = 0;
-                        for (let i = 0; i < samples.length; i++) {
-                            if (samples[i].type === 'key') lastKeyIdx = i;
-                            if (samples[i].timestamp >= startTimeUs) { startIdx = lastKeyIdx; break; }
+                        // 解码起点：默认从头（首段首帧非关键帧时，由下方 hasSeenKeyFrame 跳过前导 delta 帧）；
+                        // 首段指定了录制起点时，回退到起点之前最近的关键帧
+                        let hasSeenKeyFrame = false;
+                        let startIdx = 0;
+                        if (clipOrdinal === 0 && recordingStartTime > 0) {
+                            const startTimeUs = recordingStartTime * 1000000;
+                            let lastKeyIdx = 0;
+                            for (let i = 0; i < samples.length; i++) {
+                                if (samples[i].type === 'key') lastKeyIdx = i;
+                                if (samples[i].timestamp >= startTimeUs) { startIdx = lastKeyIdx; break; }
+                            }
+                        }
+
+                        for (let i = startIdx; i < samples.length; i++) {
+                            if (!isRecording || clipAborted || decoder.state !== 'configured') break;
+
+                            const s = samples[i];
+                            const isKeyFrame = s.type === 'key';
+
+                            // 关键帧之前的 delta 帧无法解码（黑屏/绿屏），一律跳过
+                            if (!hasSeenKeyFrame && !isKeyFrame) {
+                                continue;
+                            }
+                            hasSeenKeyFrame = true;
+
+                            while (isRecording && !clipAborted && decoder.state === 'configured'
+                                && (decoder.decodeQueueSize > 8 || (encoder && encoder.encodeQueueSize > 8))) {
+                                await waitForQueueDrain(decoder);
+                            }
+                            if (!isRecording || clipAborted || decoder.state !== 'configured') break;
+
+                            const sampleData = await s.loadData();
+                            if (!sampleData) {
+                                console.warn(`样本 #${i} 超出文件范围，本段提前结束`);
+                                break;
+                            }
+                            decoder.decode(new EncodedVideoChunk({
+                                type: s.type,
+                                timestamp: s.timestamp,
+                                duration: s.duration,
+                                data: sampleData
+                            }));
+                        }
+
+                        if (isRecording && !clipAborted && decoder.state === 'configured') {
+                            await decoder.flush();
+                            while (pendingFramesCount > 0 && isRecording && !clipAborted) {
+                                await waitForFrameProcessed();
+                            }
+                        }
+                    } finally {
+                        if (decoder.state !== 'closed') {
+                            try { decoder.close(); } catch (_) { }
                         }
                     }
-
-                    for (let i = startIdx; i < samples.length; i++) {
-                        if (!isRecording) break;
-
-                        const s = samples[i];
-                        const isKeyFrame = s.type === 'key';
-
-                        // 关键帧之前的 delta 帧无法解码（黑屏/绿屏），一律跳过
-                        if (!hasSeenKeyFrame && !isKeyFrame) {
-                            continue;
-                        }
-                        hasSeenKeyFrame = true;
-
-                        while (isRecording && (decoder.decodeQueueSize > 8 || (encoder && encoder.encodeQueueSize > 8))) {
-                            await yieldMacrotask();
-                        }
-
-                        const sampleData = await s.loadData();
-                        // 文件被截断时 readSampleData 返回 null（样本越过 EOF）。样本按文件偏移递增，
-                        // 首个越界样本之后的全部样本必然也越界，故直接结束本段，保留已解码内容；
-                        // 此前会把 null 塞给 EncodedVideoChunk 抛出 TypeError，整次合成失败。
-                        if (!sampleData) {
-                            console.warn(`样本 #${i} 超出文件范围，本段提前结束`);
-                            break;
-                        }
-                        decoder.decode(new EncodedVideoChunk({
-                            type: s.type,
-                            timestamp: s.timestamp,
-                            duration: s.duration,
-                            data: sampleData
-                        }));
-                    }
-
-                    if (isRecording) {
-                        await decoder.flush();
-                        while (pendingFramesCount > 0) {
-                            await waitForFrameProcessed();
-                        }
-                    }
-                    decoder.close();
                 };
 
                 try {
@@ -1008,14 +1060,12 @@
                 try { if (encoder.state !== 'closed') encoder.close(); } catch (_) { }
                 encoder = null;
             }
-            if (vid) {
+            if (vid && vid.videoWidth > 0 && vid.videoHeight > 0) {
                 const layout = getCompositeLayout(vid.videoWidth, vid.videoHeight);
                 cvs.width = layout.width;
                 cvs.height = layout.height;
                 compositeSplitBelow = layout.splitBelow;
-                cachedCanvasWidth = -1;
-                cachedCanvasHeight = -1;
-                textTextureInitialized = false;
+                resetCanvasCache();
             }
             updateStartButtonState();
             stopRecBtn.disabled = true;
@@ -1059,7 +1109,15 @@
                 const file = new File([finalBlob], `${vidName}_stamp.mp4`, { type: 'video/mp4', lastModified: originalFileLastModified || Date.now() });
                 const url = URL.createObjectURL(file);
                 const a = document.createElement('a'); a.href = url; a.download = file.name; a.click();
-                setTimeout(() => { URL.revokeObjectURL(url); currentStatusKey = 'statusDone'; currentStatusArg = null; currentStatusIsRec = false; updateStatus(t('statusDone')); }, 1000);
+                // 延迟 30s 释放 ObjectURL，避免移动端大文件尚未完成读取就被撤销
+                setTimeout(() => URL.revokeObjectURL(url), 30000);
+                doneStatusTimeoutId = setTimeout(() => {
+                    doneStatusTimeoutId = null;
+                    if (!isRecording && !startRequestPending) {
+                        currentStatusKey = 'statusDone'; currentStatusArg = null; currentStatusIsRec = false;
+                        updateStatus(t('statusDone'));
+                    }
+                }, 1000);
             }
         } catch (e) {
             // finalize / 元数据修补失败：必须在此处收尾，否则手动点击「保存视频」触发的失败
@@ -1073,14 +1131,12 @@
                 try { if (encoder.state !== 'closed') encoder.close(); } catch (_) { }
                 encoder = null;
             }
-            if (vid) {
+            if (vid && vid.videoWidth > 0 && vid.videoHeight > 0) {
                 const layout = getCompositeLayout(vid.videoWidth, vid.videoHeight);
                 cvs.width = layout.width;
                 cvs.height = layout.height;
                 compositeSplitBelow = layout.splitBelow;
-                cachedCanvasWidth = -1;
-                cachedCanvasHeight = -1;
-                textTextureInitialized = false;
+                resetCanvasCache();
             }
             // 释放各片段解析器的顺序预读缓冲（每个最多 1MB）
             for (const c of clips) { if (c.parser) c.parser.releaseReadBuffer(); }
@@ -1150,8 +1206,21 @@
         let blinkPhase = 0;
 
         if (ctx.parsedFrames && ctx.parsedFrames.length > 0) {
-            const frameIndex = Math.min(Math.floor(currentTime * ctx.fps), ctx.parsedFrames.length - 1);
-            const frame = ctx.parsedFrames[frameIndex];
+            const frames = ctx.parsedFrames;
+            let frameIndex = 0;
+            if (typeof frames[0].timestamp === 'number') {
+                // 二分查找最接近且 <= currentTime 的帧（兼容 B 帧重排与 VFR 帧率波动）
+                let lo = 0, hi = frames.length - 1;
+                while (lo < hi) {
+                    const mid = (lo + hi + 1) >> 1;
+                    if (frames[mid].timestamp <= currentTime + 1e-4) lo = mid;
+                    else hi = mid - 1;
+                }
+                frameIndex = lo;
+            } else {
+                frameIndex = Math.max(0, Math.min(Math.floor(currentTime * ctx.fps), frames.length - 1));
+            }
+            const frame = frames[frameIndex];
             if (frame && frame.sei) {
                 const sei = frame.sei;
                 const speed = Math.round((sei.vehicleSpeedMps || 0) * 3.6);
@@ -1207,29 +1276,41 @@
             const unitStr = L.unitStr;
             const unitW = L.unitW;
             const speedSlotW = digitSlotW + unitW;
+            const timeStrWidth = textCtx.measureText(timeStr).width;
+            const totalRequiredW = pad * 2 + timeStrWidth + speedSlotW + gearSlotW + blinkerSlotW + brakeSlotW + accelSlotW + apSlotW + seiGap * 6;
+            const drawScale = totalRequiredW > cvs.width && totalRequiredW > 0 ? (cvs.width / totalRequiredW) : 1;
+            const effFont = cachedFontSize * drawScale;
+            const effGap = seiGap * drawScale;
 
-            const apX = innerRight - apSlotW;
-            const accelX = apX - seiGap - accelSlotW;
-            const brakeX = accelX - seiGap - brakeSlotW;
-            const blinkerX = brakeX - seiGap - blinkerSlotW;
-            const gearX = blinkerX - seiGap - gearSlotW;
-            const speedX = gearX - seiGap - speedSlotW;
+            // Date/Time
+            textCtx.font = `400 ${effFont}px ${fontStack}`;
+            const effTextY = TelemetryRenderer.getVisualTextY(textCtx, centerY, "0");
+            textCtx.fillStyle = '#d1d1d1';
+            textCtx.textAlign = 'left';
+            textCtx.fillText(timeStr, innerLeft, effTextY);
+
+            const apX = innerRight - apSlotW * drawScale;
+            const accelX = apX - effGap - accelSlotW * drawScale;
+            const brakeX = accelX - effGap - brakeSlotW * drawScale;
+            const blinkerX = brakeX - effGap - blinkerSlotW * drawScale;
+            const gearX = blinkerX - effGap - gearSlotW * drawScale;
+            const speedX = gearX - effGap - speedSlotW * drawScale;
 
             // Render Tesla Vector Controls
-            TelemetryRenderer.drawTeslaAP(textCtx, apX, centerY, cachedFontSize, apState, fontStack);
-            TelemetryRenderer.drawTeslaAccel(textCtx, accelX, centerY, cachedFontSize, accelNum, fontStack);
-            TelemetryRenderer.drawTeslaBrake(textCtx, brakeX, centerY, cachedFontSize, isBrakeOn);
-            TelemetryRenderer.drawTeslaBlinkers(textCtx, blinkerX, centerY, cachedFontSize, isLeftBlinkerOn, isRightBlinkerOn, blinkPhase);
-            TelemetryRenderer.drawTeslaGear(textCtx, gearX, centerY, cachedFontSize, gearStr, fontStack);
+            TelemetryRenderer.drawTeslaAP(textCtx, apX, centerY, effFont, apState, fontStack);
+            TelemetryRenderer.drawTeslaAccel(textCtx, accelX, centerY, effFont, accelNum, fontStack);
+            TelemetryRenderer.drawTeslaBrake(textCtx, brakeX, centerY, effFont, isBrakeOn);
+            TelemetryRenderer.drawTeslaBlinkers(textCtx, blinkerX, centerY, effFont, isLeftBlinkerOn, isRightBlinkerOn, blinkPhase);
+            TelemetryRenderer.drawTeslaGear(textCtx, gearX, centerY, effFont, gearStr, fontStack);
 
             // Speed
-            textCtx.font = `400 ${cachedFontSize}px ${fontStack}`;
+            textCtx.font = `400 ${effFont}px ${fontStack}`;
             textCtx.textAlign = 'left';
             textCtx.textBaseline = 'middle';
             textCtx.fillStyle = '#d1d1d1';
-            textCtx.fillText(unitStr, speedX + digitSlotW, textCenterY);
+            textCtx.fillText(unitStr, speedX + digitSlotW * drawScale, effTextY);
             textCtx.textAlign = 'right';
-            textCtx.fillText(speedVal, speedX + digitSlotW, textCenterY);
+            textCtx.fillText(speedVal, speedX + digitSlotW * drawScale, effTextY);
 
             lastRenderedTimeStr = timeStr;
             lastRenderedSeiStr = seiText;
@@ -1286,10 +1367,6 @@
         }
 
         gl.bindVertexArray(null);
-
-        if (isRecording) {
-            gl.flush();
-        }
     };
 
     let lastVidTime = -1;
@@ -1307,10 +1384,14 @@
             timeSlider.value = globalTimeToSlider(gt);
         }
         const gtDisplay = mergedOffsets[previewClipIndex] + vid.currentTime;
-        timeDisplay.textContent = `${formatTime(gtDisplay)} / ${formatTime(mergedTotalDuration)}`;
+        const timeText = `${formatTime(gtDisplay)} / ${formatTime(mergedTotalDuration)}`;
+        if (timeText !== lastTimeDisplayStr) {
+            lastTimeDisplayStr = timeText;
+            timeDisplay.textContent = timeText;
+        }
 
         const now = Date.now();
-        if (!vid.paused && !document.hidden) {
+        if (!vid.paused && !document.hidden && (!vid.duration || vid.currentTime < vid.duration - 0.1)) {
             if (vid.currentTime === lastVidTime) {
                 if (now - lastVidTimeUpdate > 500) {
                     vid.currentTime += 0.005;
@@ -1362,7 +1443,6 @@
         const nextVid = createFreshVideo();
         let isReady = false;
         let dimensionsSet = false;
-        let wxBridgeHandler = null;
         let isSeeking = false;
 
         const onReady = () => {
@@ -1373,9 +1453,7 @@
                 cvs.width = layout.width;
                 cvs.height = layout.height;
                 compositeSplitBelow = layout.splitBelow;
-                cachedCanvasWidth = -1;
-                cachedCanvasHeight = -1;
-                textTextureInitialized = false;
+                resetCanvasCache();
 
                 const totalPx = nextVid.videoWidth * nextVid.videoHeight;
                 scrubThrottleMs = totalPx > 2000000 ? 50 : 16;
@@ -1412,9 +1490,9 @@
             firstPlayTargetTime = wasPendingSeek ? pendingSeekTime
                 : (firstKeyFrameTime > 0.02 ? firstKeyFrameTime : 0);
             pendingSeekTime = null;
-            if (wxBridgeHandler) {
-                document.removeEventListener('WeixinJSBridgeReady', wxBridgeHandler);
-                wxBridgeHandler = null;
+            if (activeWxBridgeHandler) {
+                document.removeEventListener('WeixinJSBridgeReady', activeWxBridgeHandler);
+                activeWxBridgeHandler = null;
             }
 
             currentStatusKey = 'statusReady'; currentStatusArg = null; currentStatusIsRec = false;
@@ -1478,8 +1556,7 @@
                 // even while the video appears paused. Use load()+events only on iOS.
                 if (isIOSDevice()) {
                     // On iOS, rely purely on loadedmetadata/canplay events for readiness.
-                    // load() is enough to kick off the media pipeline without the play() side effects.
-                    if (doLoad) nextVid.load();
+                    // load() above already kicked off the media pipeline without play() side effects.
                     return;
                 }
                 const p = nextVid.play();
@@ -1500,8 +1577,8 @@
         if (typeof WeixinJSBridge !== 'undefined') {
             WeixinJSBridge.invoke('getNetworkType', {}, () => tryActivate(true));
         }
-        wxBridgeHandler = () => tryActivate(true);
-        document.addEventListener('WeixinJSBridgeReady', wxBridgeHandler, { once: true });
+        activeWxBridgeHandler = () => tryActivate(true);
+        document.addEventListener('WeixinJSBridgeReady', activeWxBridgeHandler, { once: true });
     };
 
     const handleFiles = async (fileList) => {
@@ -1522,6 +1599,8 @@
         // event.json 坐标（合并后写入首段元数据）。先记住旧值：新一批视频若全部解析失败，
         // 保留的仍是旧片段，坐标也应随之回退，避免把失败批次的坐标写进旧视频。
         const prevLocation = eventLocation;
+        let parsedNewLocation = null;
+        let hasValidJson = false;
         if (jsonFile) {
             try {
                 const text = await jsonFile.text();
@@ -1529,24 +1608,28 @@
                 const lat = data.est_lat !== undefined ? data.est_lat : data.latitude;
                 const lon = data.est_lon !== undefined ? data.est_lon : data.longitude;
                 if (lat !== undefined && lon !== undefined && !isNaN(parseFloat(lat)) && !isNaN(parseFloat(lon))) {
-                    eventLocation = { lat: parseFloat(lat), lon: parseFloat(lon) };
-                    console.log("已成功读取 event.json 坐标:", eventLocation, "坐标系:", getGpsCoordSystem());
-                } else {
-                    eventLocation = null;
+                    parsedNewLocation = { lat: parseFloat(lat), lon: parseFloat(lon) };
+                    hasValidJson = true;
+                    console.log("已成功读取 event.json 坐标:", parsedNewLocation, "坐标系:", getGpsCoordSystem());
                 }
             } catch (e) {
                 console.warn("读取 event.json 失败:", e);
-                eventLocation = null;
             }
-        } else {
-            eventLocation = null;
         }
 
-        if (videoFiles.length === 0) return;
+        // 若未选择视频文件：仅在成功读取到新 event.json 时更新坐标，避免误选其他文件时误清空旧坐标
+        if (videoFiles.length === 0) {
+            if (hasValidJson) eventLocation = parsedNewLocation;
+            return;
+        }
+        eventLocation = hasValidJson ? parsedNewLocation : null;
 
+        if (doneStatusTimeoutId !== null) {
+            clearTimeout(doneStatusTimeoutId);
+            doneStatusTimeoutId = null;
+        }
         syncPlayButton(true);
-        cachedCanvasWidth = -1; cachedCanvasHeight = -1;
-        textTextureInitialized = false;
+        resetCanvasCache();
         // 图标缓存按渲染尺寸建键，换视频（分辨率可能变化）时清空，避免旧尺寸条目滞留
         TelemetryRenderer.clearIconCache();
         videoViewer.style.display = "block"; dropZone.style.display = "none";
@@ -1638,32 +1721,39 @@
                     let resolved = false;
                     let seekRetryCount = 0;
                     const MAX_SEEK_RETRIES = 3;
+                    const targetVid = vid;
                     const resolvePlay = () => {
-                        if (resolved) return;
+                        if (resolved || vid !== targetVid) return;
                         // Verify seek actually took effect; on iOS the seeked event may
                         // fire before the decoder position is actually updated.
-                        if (Math.abs(vid.currentTime - targetTime) > 0.25 && seekRetryCount < MAX_SEEK_RETRIES) {
+                        if (Math.abs(targetVid.currentTime - targetTime) > 0.25 && seekRetryCount < MAX_SEEK_RETRIES) {
                             seekRetryCount++;
-                            vid.currentTime = targetTime;
+                            targetVid.currentTime = targetTime;
                             return;
                         }
                         resolved = true;
-                        vid.removeEventListener('seeked', resolvePlay);
+                        if (firstPlayTimeoutId !== null) {
+                            clearTimeout(firstPlayTimeoutId);
+                            firstPlayTimeoutId = null;
+                        }
+                        targetVid.removeEventListener('seeked', resolvePlay);
                         // Final safety: force currentTime to target before playing
-                        if (vid.currentTime !== targetTime) {
-                            vid.currentTime = targetTime;
+                        if (targetVid.currentTime !== targetTime) {
+                            targetVid.currentTime = targetTime;
                         }
                         doPlay();
                     };
-                    vid.addEventListener('seeked', resolvePlay);
-                    vid.currentTime = targetTime;
+                    targetVid.addEventListener('seeked', resolvePlay);
+                    targetVid.currentTime = targetTime;
                     // Safety timeout much longer than 200ms — iOS may take 1-2s to complete seek.
                     // If seeked never fires (e.g. video not loaded enough), fall back after 5s.
-                    setTimeout(() => {
-                        if (!resolved) {
+                    if (firstPlayTimeoutId !== null) clearTimeout(firstPlayTimeoutId);
+                    firstPlayTimeoutId = setTimeout(() => {
+                        firstPlayTimeoutId = null;
+                        if (!resolved && vid === targetVid) {
                             resolved = true;
-                            vid.removeEventListener('seeked', resolvePlay);
-                            vid.currentTime = targetTime;
+                            targetVid.removeEventListener('seeked', resolvePlay);
+                            targetVid.currentTime = targetTime;
                             doPlay();
                         }
                     }, 5000);

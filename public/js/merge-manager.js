@@ -82,6 +82,7 @@
 
         console.log(`[${file.name}] 时间基准来源: ${timeBaseSource}`);
 
+        const dotIdx = file.name.lastIndexOf('.');
         return {
             file,
             parser,
@@ -89,7 +90,7 @@
             samples,
             parsedFrames,
             enumFields,
-            name: file.name.substring(0, file.name.lastIndexOf('.')),
+            name: dotIdx > 0 ? file.name.substring(0, dotIdx) : file.name,
             lastModified: file.lastModified,
             width: config.width,
             height: config.height,
@@ -115,7 +116,11 @@
     const analyzeClips = (clips) => {
         const ref = clips[0];
         const resolutionOk = !ref || clips.every(c => c.width === ref.width && c.height === ref.height);
-        return { resolutionOk };
+        const fpsMismatch = !!ref && clips.some(c => Math.abs(c.fps - ref.fps) > 1);
+        if (fpsMismatch) {
+            console.warn('检测到片段帧率不一致，合成将统一以首段帧率作为时间基准:', clips.map(c => c.fps));
+        }
+        return { resolutionOk, fpsMismatch };
     };
 
     window.MergeManager = {

@@ -115,6 +115,31 @@ class DashcamMP4 {
         return s;
     }
 
+    _parseHevcCodec(offset, size) {
+        if (size < 13) return 'hvc1.1.6.L120.B0';
+        const b1 = this.view.getUint8(offset + 1);
+        const profileSpace = ['', 'A', 'B', 'C'][(b1 >> 6) & 0x03];
+        const tierFlag = (b1 & 0x20) ? 'H' : 'L';
+        const profileIdc = b1 & 0x1F;
+        // RFC 6381: profile_compatibility_flags is encoded in reverse bit order
+        const rawCompat = this.view.getUint32(offset + 2);
+        let revCompat = 0;
+        for (let i = 0; i < 32; i++) {
+            if ((rawCompat >>> i) & 1) revCompat |= (1 << (31 - i));
+        }
+        const compatHex = (revCompat >>> 0).toString(16).toUpperCase();
+        const levelIdc = this.view.getUint8(offset + 12);
+        const constraintBytes = [];
+        for (let i = 0; i < 6; i++) constraintBytes.push(this.view.getUint8(offset + 6 + i));
+        while (constraintBytes.length > 0 && constraintBytes[constraintBytes.length - 1] === 0) {
+            constraintBytes.pop();
+        }
+        const constraintStr = constraintBytes.length > 0
+            ? '.' + constraintBytes.map(b => b.toString(16).toUpperCase()).join('.')
+            : '';
+        return `hvc1.${profileSpace}${profileIdc}.${compatHex}.${tierFlag}${levelIdc}${constraintStr}`;
+    }
+
     async readSampleData(offset, size) {
         // 顺序预读缓冲：解析与合成都是严格递增访问，命中率接近 100%。
         // 原先的 LRU 缓存在顺序场景下命中率为 0，却会常驻若干最大样本，纯属浪费。
@@ -205,6 +230,7 @@ class DashcamMP4 {
                     { name: 'hev1', desc: 'hvcC', type: 'hevc' }
                 ]) {
                     try {
+                        if (stsd.start + 8 > stsd.end) break;
                         videoBoxEntry = this.findBox(stsd.start + 8, stsd.end, format.name);
                         descriptionBoxName = format.desc;
                         type = format.type;
@@ -213,14 +239,16 @@ class DashcamMP4 {
                 }
 
                 if (videoBoxEntry) {
+                    if (videoBoxEntry.start + 78 > videoBoxEntry.end) continue;
                     this.isHEVC = (type === 'hevc');
                     const descriptionBox = this.findBox(videoBoxEntry.start + 78, videoBoxEntry.end, descriptionBoxName);
                     let codec = "";
                     if (type === 'avc') {
+                        if (descriptionBox.size < 4) continue;
                         const o = descriptionBox.start;
                         codec = `avc1.${this.hex(this.view.getUint8(o + 1))}${this.hex(this.view.getUint8(o + 2))}${this.hex(this.view.getUint8(o + 3))}`;
                     } else {
-                        codec = 'hvc1.1.6.L120.B0';
+                        codec = this._parseHevcCodec(descriptionBox.start, descriptionBox.size);
                     }
 
                     const mdhd = this.findBox(mdia.start, mdia.end, 'mdhd');
@@ -324,11 +352,12 @@ class DashcamMP4 {
         let currentTimeUs = 0;
         let stscCursor = 0;
 
-        // 共享的 loadData：长视频有数万个样本，若每个样本各自持有一个闭包，
-        // 会额外产生数万个函数对象。通过 this 绑定复用同一个函数。
+        // 通过原型共享 loadData 方法，避免数万个样本对象各自携带 loadData 自有属性。
         const self = this;
-        const loadSampleData = function () {
-            return self.readSampleData(this.offset, this.size);
+        const sampleProto = {
+            loadData() {
+                return self.readSampleData(this.offset, this.size);
+            }
         };
         let currentSamplesPerChunk = sampleToChunk.length > 0 ? sampleToChunk[0].samplesPerChunk : 1;
 
@@ -345,14 +374,12 @@ class DashcamMP4 {
                 const size = sampleSizes[currentSample];
                 const durationMs = config.durations[currentSample] || (1000 / 36);
                 const ptsOffsetUs = ptsOffsets ? (ptsOffsets[currentSample] / config.timescale) * 1000000 : 0;
-                const sampleObj = {
-                    offset,
-                    size,
-                    timestamp: Math.round(currentTimeUs + ptsOffsetUs),
-                    duration: Math.round(durationMs * 1000),
-                    type: keyframes.has(currentSample) ? 'key' : 'delta'
-                };
-                sampleObj.loadData = loadSampleData;
+                const sampleObj = Object.create(sampleProto);
+                sampleObj.offset = offset;
+                sampleObj.size = size;
+                sampleObj.timestamp = Math.round(currentTimeUs + ptsOffsetUs);
+                sampleObj.duration = Math.round(durationMs * 1000);
+                sampleObj.type = keyframes.has(currentSample) ? 'key' : 'delta';
                 samples.push(sampleObj);
 
                 offset += size;
@@ -384,6 +411,8 @@ class DashcamMP4 {
         const frames = [];
         let pendingSei = null;
         let lastYield = nowMs();
+        let needsSort = false;
+        let prevTimestamp = -Infinity;
 
         const samples = this.getSamples();
         for (let idx = 0; idx < samples.length; idx++) {
@@ -394,6 +423,7 @@ class DashcamMP4 {
             const dv = new DataView(sampleBuf.buffer, sampleBuf.byteOffset, sampleBuf.byteLength);
             let cursor = 0;
             const end = sampleBuf.byteLength;
+            let hasVcl = false;
             while (cursor + 4 <= end) {
                 const len = dv.getUint32(cursor);
                 cursor += 4;
@@ -404,13 +434,23 @@ class DashcamMP4 {
 
                 if ((!this.isHEVC && type === 6) || (this.isHEVC && type === 39)) {
                     const headerLen = this.isHEVC ? 2 : 1;
-                    const seiData = new Uint8Array(sampleBuf.subarray(cursor + headerLen, cursor + len));
-                    pendingSei = this.decodeSei(seiData, SeiMetadata);
+                    // decodeSei 同步读取并通过 _reusableSeiBuf 去防竞争字节，无需拷贝 subarray
+                    const seiData = sampleBuf.subarray(cursor + headerLen, cursor + len);
+                    const decoded = this.decodeSei(seiData, SeiMetadata);
+                    if (decoded) pendingSei = decoded;
                 } else if ((!this.isHEVC && type >= 1 && type <= 5) || (this.isHEVC && type <= 31)) {
-                    frames.push({ sei: pendingSei });
-                    pendingSei = null;
+                    hasVcl = true;
                 }
                 cursor += len;
+            }
+
+            // 每个 MP4 sample 视为一个访问单元（视频帧），避免多 slice 导致重复 push 和 SEI 丢失
+            if (hasVcl) {
+                const ts = s.timestamp / 1000000;
+                if (ts < prevTimestamp) needsSort = true;
+                prevTimestamp = ts;
+                frames.push({ sei: pendingSei, timestamp: ts });
+                pendingSei = null;
             }
 
             // 每累积约 8ms 的同步扫描就让出一次主线程。这段循环要读完整个码流，
@@ -419,6 +459,10 @@ class DashcamMP4 {
                 await yieldToUi();
                 lastYield = nowMs();
             }
+        }
+        // 含 B 帧的视频解码序与显示序不同，按 PTS 排序以支持 drawFrame 二分查找
+        if (needsSort) {
+            frames.sort((a, b) => a.timestamp - b.timestamp);
         }
         return frames;
     }
@@ -430,8 +474,14 @@ class DashcamMP4 {
         while (i < nal.length && nal[i] === 0x42) i++;
         if (i <= 3 || i + 1 >= nal.length || nal[i] !== 0x69) return null;
 
+        // 仅移除合法的 RBSP trailing bits（尾随 0x00 填充与 0x80 停止位）
+        let payloadEnd = nal.length;
+        while (payloadEnd > i + 1 && nal[payloadEnd - 1] === 0x00) payloadEnd--;
+        if (payloadEnd > i + 1 && nal[payloadEnd - 1] === 0x80) payloadEnd--;
+        if (payloadEnd <= i + 1) return null;
+
         try {
-            const d = SeiMetadata.decode(this.stripEmulationBytes(nal.subarray(i + 1, nal.length - 1)));
+            const d = SeiMetadata.decode(this.stripEmulationBytes(nal.subarray(i + 1, payloadEnd)));
             if (!d) return null;
 
             // 只保留绘制真正需要的字段。protobuf 的 Message 实例带有原型链和全部 16 个字段，
@@ -470,9 +520,7 @@ class DashcamMP4 {
     }
 
     readAscii(start, len) {
-        let s = '';
-        for (let i = 0; i < len; i++) s += String.fromCharCode(this.view.getUint8(start + i));
-        return s;
+        return this._ascii(this._boxData, start, len);
     }
 
     hex(n) { return n.toString(16).padStart(2, '0'); }
@@ -519,5 +567,5 @@ window.DashcamMP4 = DashcamMP4;
         return { SeiMetadata, enumFields: cachedEnumFields };
     }
 
-    window.DashcamHelpers = { initProtobuf, MP4_EPOCH_OFFSET };
+    window.DashcamHelpers = { initProtobuf, MP4_EPOCH_OFFSET, yieldToUi };
 })();

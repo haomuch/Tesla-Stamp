@@ -1,4 +1,4 @@
-const CACHE_NAME = 'tesla-dashcam-stamp-v7';
+const CACHE_NAME = 'tesla-dashcam-stamp-v8';
 const ASSETS_TO_CACHE = [
   './index.html',
   './manifest.json',
@@ -44,19 +44,23 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  if (req.method !== 'GET' || !/^https?:\/\//.test(req.url)) return;
+
   event.respondWith(
     caches.open(CACHE_NAME).then((cache) => {
-      return cache.match(event.request).then((cachedResponse) => {
-        const fetchPromise = fetch(event.request, { cache: 'no-cache' }).then((networkResponse) => {
+      return cache.match(req).then((cachedResponse) => {
+        const fetchPromise = fetch(req, { cache: 'no-cache' }).then((networkResponse) => {
           if (!networkResponse || networkResponse.status !== 200 || networkResponse.type !== 'basic') {
             return networkResponse;
           }
-          
+
           const responseToCache = networkResponse.clone();
-          cache.put(event.request, responseToCache);
+          cache.put(req, responseToCache).catch(() => {});
           return networkResponse;
         }).catch((err) => {
           console.warn('Background fetch failed:', err);
+          return cachedResponse || new Response('Offline', { status: 503, statusText: 'Service Unavailable' });
         });
 
         return cachedResponse || fetchPromise;

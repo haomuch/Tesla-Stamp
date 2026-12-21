@@ -9,9 +9,10 @@
  * 外加若干次无阴影的 fillText / fillRect。
  */
 
-// --- 图标缓存 ---
+// --- 图标与文字度量缓存 ---
 const ICON_CACHE = new Map();
 const ICON_CACHE_LIMIT = 256;
+const TEXT_METRICS_CACHE = new Map();
 
 const getCachedIcon = (key, w, h, draw) => {
     let canvas = ICON_CACHE.get(key);
@@ -25,15 +26,28 @@ const getCachedIcon = (key, w, h, draw) => {
     return canvas;
 };
 
-const clearIconCache = () => ICON_CACHE.clear();
+const clearIconCache = () => {
+    ICON_CACHE.clear();
+    TEXT_METRICS_CACHE.clear();
+};
+
+function getCachedTextMetrics(ctx, sampleText = "0") {
+    const cacheKey = `${ctx.font}|${sampleText}`;
+    let cached = TEXT_METRICS_CACHE.get(cacheKey);
+    if (cached) return cached;
+    if (TEXT_METRICS_CACHE.size >= ICON_CACHE_LIMIT) TEXT_METRICS_CACHE.clear();
+    const m = ctx.measureText(sampleText);
+    const offsetY = (m && m.actualBoundingBoxAscent !== undefined && m.actualBoundingBoxDescent !== undefined)
+        ? (m.actualBoundingBoxDescent - m.actualBoundingBoxAscent) / 2
+        : 0;
+    cached = { width: m ? m.width : 0, offsetY };
+    TEXT_METRICS_CACHE.set(cacheKey, cached);
+    return cached;
+}
 
 function getVisualTextY(ctx, centerY, sampleText = "0") {
     ctx.textBaseline = 'middle';
-    const m = ctx.measureText(sampleText);
-    if (m && m.actualBoundingBoxAscent !== undefined && m.actualBoundingBoxDescent !== undefined) {
-        return centerY - (m.actualBoundingBoxDescent - m.actualBoundingBoxAscent) / 2;
-    }
-    return centerY;
+    return centerY - getCachedTextMetrics(ctx, sampleText).offsetY;
 }
 
 function drawRoundRect(ctx, x, y, w, h, r) {
@@ -267,7 +281,7 @@ function drawTeslaAccel(ctx, x, centerY, size, accelNum, fontStack) {
     ctx.fillStyle = mainColor;
     const textCenterY = getVisualTextY(ctx, centerY, "0");
 
-    const dW = ctx.measureText("0").width;
+    const dW = getCachedTextMetrics(ctx, "0").width;
     const numStr = isValValid ? pct.toString() : "--";
     const numDigits = Math.max(2, numStr.length);
     const percentX = textX + numDigits * dW;
@@ -334,39 +348,29 @@ function drawTeslaBlinkers(ctx, x, centerY, size, isLeftOn, isRightOn, blinkPhas
             c.closePath();
         };
 
+        const drawArrow = (state, pathFn) => {
+            if (state === 2) {
+                c.shadowColor = 'rgba(16, 185, 129, 0.8)';
+                c.shadowBlur = size * 0.4;
+                c.fillStyle = '#10B981';
+                c.strokeStyle = '#34D399';
+            } else {
+                c.shadowBlur = 0;
+                c.fillStyle = state === 1 ? '#1F3A2B' : '#2D333B';
+                c.strokeStyle = state === 1 ? '#059669' : '#4B5563';
+            }
+            pathFn();
+            c.fill();
+            c.stroke();
+        };
+
         c.save();
         c.lineJoin = 'round';
         c.lineWidth = Math.max(1, size * 0.04);
 
-        // Left Turn Signal Arrow
-        if (leftState === 2) {
-            c.shadowColor = 'rgba(16, 185, 129, 0.8)';
-            c.shadowBlur = size * 0.4;
-            c.fillStyle = '#10B981';
-            c.strokeStyle = '#34D399';
-        } else {
-            c.shadowBlur = 0;
-            c.fillStyle = leftState === 1 ? '#1F3A2B' : '#2D333B';
-            c.strokeStyle = leftState === 1 ? '#059669' : '#4B5563';
-        }
-        pathLeftArrow(pad);
-        c.fill();
-        c.stroke();
-
-        // Right Turn Signal Arrow
-        if (rightState === 2) {
-            c.shadowColor = 'rgba(16, 185, 129, 0.8)';
-            c.shadowBlur = size * 0.4;
-            c.fillStyle = '#10B981';
-            c.strokeStyle = '#34D399';
-        } else {
-            c.shadowBlur = 0;
-            c.fillStyle = rightState === 1 ? '#1F3A2B' : '#2D333B';
-            c.strokeStyle = rightState === 1 ? '#059669' : '#4B5563';
-        }
-        pathRightArrow(pad + arrowW + gap);
-        c.fill();
-        c.stroke();
+        // Left & Right Turn Signal Arrows
+        drawArrow(leftState, () => pathLeftArrow(pad));
+        drawArrow(rightState, () => pathRightArrow(pad + arrowW + gap));
 
         c.restore();
     });
